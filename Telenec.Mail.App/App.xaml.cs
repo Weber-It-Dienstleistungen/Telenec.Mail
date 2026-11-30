@@ -235,6 +235,8 @@ public partial class App : Application
                         ISettingsStore,
                         SqliteSettingsStore>();
 
+                    services.AddSingleton<SpamSenderStore>();
+
                     /*
                      * Erkannte Lesebestätigungen werden lokal
                      * pro Mailkonto und ursprünglicher

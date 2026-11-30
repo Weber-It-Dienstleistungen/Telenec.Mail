@@ -31,6 +31,10 @@ public static class SettingsKeys
     public const string MailRulesDefinitions =
         "Mail.Rules.Definitions";
 
+    // Local, account-specific explicit sender block list.
+    public const string SpamBlockedSenders =
+        "Mail.Spam.BlockedSenders";
+
     /*
      * Anwendungsweit:
      * Tray- und Windows-Start-Verhalten gelten für die
