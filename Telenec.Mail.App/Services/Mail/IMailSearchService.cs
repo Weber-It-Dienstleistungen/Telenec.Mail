@@ -18,6 +18,13 @@ public interface IMailSearchService
             int maximumResultCount = 200,
             CancellationToken cancellationToken = default);
 
+    // Read-only, uncapped exact sender lookup within one explicitly chosen folder.
+    Task<IReadOnlyList<MailSearchHitData>> FindBySendersAsync(
+        Guid accountId,
+        string folderId,
+        IReadOnlyCollection<string> senderAddresses,
+        CancellationToken cancellationToken = default);
+
     Task<MailMessageData?>
         LoadMessageAsync(
             MailSearchHitData searchHit,

@@ -27,6 +27,8 @@ public sealed class MailKitSearchService :
     private const int MessageLoadRetryCount =
         2;
 
+    private const int ExactSenderFetchBatchSize = 250;
+
     private readonly IMailAccountStore
         _mailAccountStore;
 
@@ -182,6 +184,169 @@ public sealed class MailKitSearchService :
         {
             await DisconnectSafelyAsync(
                 client);
+        }
+    }
+
+    public async Task<IReadOnlyList<MailSearchHitData>> FindBySendersAsync(
+        Guid accountId,
+        string folderId,
+        IReadOnlyCollection<string> senderAddresses,
+        CancellationToken cancellationToken = default)
+    {
+        if (accountId == Guid.Empty)
+        {
+            throw new ArgumentException("Die Account-ID darf nicht leer sein.", nameof(accountId));
+        }
+
+        ValidateFolderId(folderId);
+        ArgumentNullException.ThrowIfNull(senderAddresses);
+
+        var requested = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var address in senderAddresses)
+        {
+            if (!SpamSenderStore.TryNormalizeSenderAddress(address, out var normalized))
+            {
+                throw new ArgumentException(
+                    "Mindestens eine Absenderadresse ist ungültig.",
+                    nameof(senderAddresses));
+            }
+
+            requested.Add(normalized);
+        }
+
+        if (requested.Count == 0)
+        {
+            return Array.Empty<MailSearchHitData>();
+        }
+
+        if (MailboxConnectivityState.IsOfflineCacheActive)
+        {
+            throw new InvalidOperationException(
+                "Diese Aktion benötigt eine aktive Verbindung zum Mailserver.");
+        }
+
+        using var client = await CreateAuthenticatedClientAsync(
+            cancellationToken, expectedAccountId: accountId);
+
+        try
+        {
+            var folder = await client.GetFolderAsync(folderId, cancellationToken);
+
+            if (folder.Attributes.HasFlag(FolderAttributes.NoSelect))
+            {
+                throw new InvalidOperationException(
+                    "Der ausgewählte Mailordner kann nicht durchsucht werden.");
+            }
+
+            await folder.OpenAsync(FolderAccess.ReadOnly, cancellationToken);
+
+            var uidValidity = folder.UidValidity;
+            if (uidValidity == 0)
+            {
+                throw new InvalidOperationException(
+                    "Der Mailserver hat keine gültige UIDVALIDITY geliefert.");
+            }
+
+            // IMAP FROM searches are substring searches, not exact mailbox
+            // comparisons. Inspect the envelope of every UID in this snapshot.
+            // Unlike the interactive search, this path has no result limit.
+            var uniqueIds = await folder.SearchAsync(
+                SearchQuery.All, cancellationToken);
+
+            EnsureExactSenderFolderIdentity(folder, uidValidity);
+
+            if (uniqueIds.Any(uid => !uid.IsValid))
+            {
+                throw new InvalidOperationException(
+                    "Der Mailserver hat ungültige Nachrichten-IDs geliefert.");
+            }
+
+            var results = new List<MailSearchHitData>();
+
+            foreach (var batch in uniqueIds.Distinct().Chunk(ExactSenderFetchBatchSize))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                EnsureExactSenderFolderIdentity(folder, uidValidity);
+
+                var summaries = await folder.FetchAsync(
+                    batch,
+                    MessageSummaryItems.UniqueId |
+                    MessageSummaryItems.Envelope |
+                    MessageSummaryItems.Flags,
+                    cancellationToken);
+
+                EnsureExactSenderFolderIdentity(folder, uidValidity);
+
+                var pending = batch.ToHashSet();
+
+                foreach (var summary in summaries)
+                {
+                    if (!summary.UniqueId.IsValid ||
+                        !pending.Remove(summary.UniqueId))
+                    {
+                        // Ignore unrelated unsolicited IMAP updates, not requested UIDs.
+                        continue;
+                    }
+
+                    if (summary.Envelope is null || !summary.Flags.HasValue)
+                    {
+                        throw new InvalidOperationException(
+                            "Der Mailserver hat einen Nachrichtenkopf nicht vollständig geliefert.");
+                    }
+
+                    // Never resurrect messages that are already marked for deletion.
+                    if (summary.Flags.Value.HasFlag(MessageFlags.Deleted))
+                    {
+                        continue;
+                    }
+
+                    // Ambiguous or missing From addresses are not classified automatically.
+                    var from = summary.Envelope.From;
+                    if (from is null || from.Count != 1 ||
+                        from[0] is not MailboxAddress mailbox ||
+                        !SpamSenderStore.TryNormalizeSenderAddress(mailbox.Address, out var sender) ||
+                        !requested.Contains(sender))
+                    {
+                        continue;
+                    }
+
+                    results.Add(CreateSearchHit(folder.FullName, uidValidity, summary));
+                }
+
+                if (pending.Count != 0)
+                {
+                    // A concurrent expunge or incomplete response invalidates the plan.
+                    // Do not return an apparently complete but partial classification set.
+                    throw new InvalidOperationException(
+                        "Der Mailordner wurde während der Absendersuche verändert. Bitte wiederholen Sie die Suche.");
+                }
+            }
+
+            EnsureExactSenderFolderIdentity(folder, uidValidity);
+
+            var activeAccount = await _mailAccountStore.GetActiveAccountAsync(cancellationToken);
+            if (activeAccount?.AccountId != accountId)
+            {
+                throw new InvalidOperationException(
+                    "Das aktive Mailkonto wurde während der Absendersuche gewechselt.");
+            }
+
+            return results.OrderByDescending(hit => hit.UniqueId).ToArray();
+        }
+        finally
+        {
+            await DisconnectSafelyAsync(client);
+        }
+    }
+
+    private static void EnsureExactSenderFolderIdentity(
+        IMailFolder folder, uint expectedUidValidity)
+    {
+        if (folder.UidValidity != expectedUidValidity)
+        {
+            throw new InvalidOperationException(
+                "Die Identität des Mailordners wurde während der Absendersuche verändert.");
         }
     }
 
@@ -1780,7 +1945,8 @@ public sealed class MailKitSearchService :
 
     private async Task<ImapClient>
         CreateAuthenticatedClientAsync(
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Guid? expectedAccountId = null)
     {
         var account =
             await _mailAccountStore
@@ -1791,6 +1957,12 @@ public sealed class MailKitSearchService :
         {
             throw new InvalidOperationException(
                 "Es ist kein aktives Mailkonto eingerichtet.");
+        }
+
+        if (expectedAccountId.HasValue && account.AccountId != expectedAccountId.Value)
+        {
+            throw new InvalidOperationException(
+                "Das aktive Mailkonto stimmt nicht mit dem angeforderten Mailkonto überein.");
         }
 
         var credential =
