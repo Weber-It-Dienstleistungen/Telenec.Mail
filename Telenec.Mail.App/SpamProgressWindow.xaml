@@ -1,0 +1,45 @@
+<Window x:Class="Telenec.Mail.App.SpamProgressWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Telenec Mail"
+        Width="440"
+        SizeToContent="Height"
+        WindowStartupLocation="CenterOwner"
+        WindowStyle="None"
+        ResizeMode="NoResize"
+        ShowInTaskbar="False"
+        Background="{StaticResource Surface.Card}"
+        Foreground="{StaticResource Text.Primary}"
+        FontFamily="{StaticResource Typography.FontFamily}">
+    <Border BorderBrush="{StaticResource Border.Default}" BorderThickness="1" Padding="26">
+        <StackPanel>
+            <TextBlock x:Name="OperationTitle"
+                       FontSize="20"
+                       FontWeight="SemiBold"
+                       TextWrapping="Wrap" />
+            <TextBlock x:Name="OperationStatus"
+                       Margin="0,14,0,12"
+                       Text="Spam-Aktion wird vorbereitet …"
+                       TextWrapping="Wrap"
+                       FontSize="13" />
+            <ProgressBar x:Name="OperationProgress"
+                         Height="9"
+                         Minimum="0"
+                         Maximum="1"
+                         IsIndeterminate="True"
+                         Foreground="{StaticResource Brand.Primary}"
+                         Background="{StaticResource Surface.Background}"
+                         AutomationProperties.Name="Fortschritt der Spam-Aktion" />
+            <TextBlock x:Name="OperationCount"
+                       Margin="0,8,0,0"
+                       Foreground="{StaticResource Text.Secondary}"
+                       FontSize="12"
+                       Visibility="Collapsed" />
+            <TextBlock Margin="0,16,0,0"
+                       Text="Die Bearbeitung kann je nach Anzahl der Nachrichten etwas dauern."
+                       TextWrapping="Wrap"
+                       Foreground="{StaticResource Text.Secondary}"
+                       FontSize="12" />
+        </StackPanel>
+    </Border>
+</Window>

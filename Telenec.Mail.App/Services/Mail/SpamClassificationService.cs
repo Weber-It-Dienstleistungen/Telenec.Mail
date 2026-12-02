@@ -31,7 +31,8 @@ public sealed class SpamClassificationService
         Guid accountId,
         IReadOnlyCollection<MailSearchHitData> selectedHits,
         bool markAsSpam,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IProgress<SpamOperationProgress>? progress = null)
     {
         if (accountId == Guid.Empty)
         {
@@ -101,6 +102,8 @@ public sealed class SpamClassificationService
 
             var addresses = requested.OrderBy(address => address, StringComparer.Ordinal).ToArray();
 
+            progress?.Report(new SpamOperationProgress("Passende Nachrichten werden gesucht …"));
+
             // Build the complete plan before making changes.
             // Other folders contribute only explicitly selected messages.
             var sourceIds = selected.Select(hit => hit.FolderId)
@@ -143,6 +146,9 @@ public sealed class SpamClassificationService
 
             try
             {
+                progress?.Report(new SpamOperationProgress(
+                    "Nachrichten werden verschoben …", 0, plan.Count));
+
                 foreach (var hit in plan)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
@@ -168,7 +174,12 @@ public sealed class SpamClassificationService
                         UidValidity = moved.TargetUidValidity,
                         UniqueId = moved.UidMappings[0].TargetUniqueId
                     }));
+
+                    progress?.Report(new SpamOperationProgress(
+                        "Nachrichten werden verschoben …", confirmed.Count, plan.Count));
                 }
+
+                progress?.Report(new SpamOperationProgress("Sperrliste wird aktualisiert …"));
 
                 // Persist only after the whole server plan was confirmed.
                 await EnsureActiveAccountAsync(accountId, cancellationToken);
@@ -198,7 +209,8 @@ public sealed class SpamClassificationService
     // must not be retried, since the original UID may no longer exist.
     public async Task UndoAsync(
         SpamClassificationResult operation,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IProgress<SpamOperationProgress>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(operation);
 
@@ -222,6 +234,8 @@ public sealed class SpamClassificationService
                 throw new InvalidOperationException("Die Sperrliste wurde zwischenzeitlich geändert.");
             }
 
+            progress?.Report(new SpamOperationProgress("Verschobene Nachrichten werden geprüft …"));
+
             // Validate every moved message before the first reverse MOVE.
             foreach (var group in operation.ConfirmedMoves.GroupBy(
                 move => move.Moved.FolderId, StringComparer.OrdinalIgnoreCase))
@@ -238,6 +252,10 @@ public sealed class SpamClassificationService
                 }
             }
 
+            var restoredCount = 0;
+            progress?.Report(new SpamOperationProgress(
+                "Nachrichten werden zurückverschoben …", 0, operation.ConfirmedMoves.Count));
+
             foreach (var move in operation.ConfirmedMoves.Reverse())
             {
                 await EnsureActiveAccountAsync(operation.AccountId, cancellationToken);
@@ -253,8 +271,12 @@ public sealed class SpamClassificationService
                 {
                     throw new InvalidOperationException("Die Rückverschiebung konnte nicht eindeutig bestätigt werden.");
                 }
+
+                progress?.Report(new SpamOperationProgress(
+                    "Nachrichten werden zurückverschoben …", ++restoredCount, operation.ConfirmedMoves.Count));
             }
 
+            progress?.Report(new SpamOperationProgress("Sperrliste wird wiederhergestellt …"));
             await EnsureActiveAccountAsync(operation.AccountId, cancellationToken);
             await _senders.SetBlockedAsync(operation.AccountId,
                 operation.ChangedBlockedSenders, !operation.MarkAsSpam, cancellationToken);
@@ -300,3 +322,6 @@ public sealed record SpamClassificationResult(
     bool Completed,
     bool ServerStateUncertain,
     bool BlockListStateUncertain);
+
+// A total is supplied only once the real message count is known.
+public sealed record SpamOperationProgress(string Status, int Completed = 0, int? Total = null);

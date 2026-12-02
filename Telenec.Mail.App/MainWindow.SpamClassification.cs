@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using System.Windows;
+using System.Windows.Threading;
 using Telenec.Mail.App.Models;
 using Telenec.Mail.App.Services.Mail;
 using Telenec.Mail.App.Services.Storage;
@@ -64,7 +65,9 @@ public partial class MainWindow
             return;
         }
 
-        await RunSpamOperationFromUiAsync(async service =>
+        await RunSpamOperationFromUiAsync(
+            markAsSpam ? "Als Spam markieren" : "Kein Spam",
+            async (service, progress) =>
         {
             if (!selectionIsCurrent())
             {
@@ -83,7 +86,8 @@ public partial class MainWindow
             // ambiguous server response. Never undo an unrelated older action.
             _viewModel.RememberSpamClassification(null);
 
-            var result = await service.ClassifyAsync(account.AccountId, hits, markAsSpam);
+            var result = await service.ClassifyAsync(
+                account.AccountId, hits, markAsSpam, progress: progress);
             if (!result.Completed)
             {
                 return $"Die Spam-Aktion konnte nicht vollständig bestätigt werden.\n\n" +
@@ -105,7 +109,8 @@ public partial class MainWindow
             return;
         }
 
-        await RunSpamOperationFromUiAsync(async service =>
+        await RunSpamOperationFromUiAsync("Spam-Aktion rückgängig machen",
+            async (service, progress) =>
         {
             if (!ReferenceEquals(_viewModel.LastSpamClassification, operation))
             {
@@ -115,13 +120,14 @@ public partial class MainWindow
             // Single-use snapshot. A failed reverse MOVE is potentially
             // already committed on the server and must not be repeated.
             _viewModel.RememberSpamClassification(null);
-            await service.UndoAsync(operation);
+            await service.UndoAsync(operation, progress: progress);
             return null;
         });
     }
 
     private async Task RunSpamOperationFromUiAsync(
-        Func<SpamClassificationService, Task<string?>> action)
+        string title,
+        Func<SpamClassificationService, IProgress<SpamOperationProgress>, Task<string?>> action)
     {
         if (!CanStartSpamOperation)
         {
@@ -134,6 +140,8 @@ public partial class MainWindow
         var rootWasEnabled = root?.IsEnabled ?? true;
         var restart = false;
         string? warning = null;
+        SpamProgressWindow? progressWindow = null;
+        var acceptServiceProgress = true;
 
         try
         {
@@ -143,10 +151,26 @@ public partial class MainWindow
             }
 
             SetSearchControlsEnabled(false);
+
+            // A separate owned WPF window also stays visible above WebView2.
+            progressWindow = new SpamProgressWindow(title) { Owner = this };
+            progressWindow.Show();
+
+            var progress = new Progress<SpamOperationProgress>(update =>
+            {
+                if (acceptServiceProgress && progressWindow.IsVisible)
+                {
+                    progressWindow.UpdateProgress(update);
+                }
+            });
+
+            // Allow the initial window to paint before any work begins.
+            await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Background);
+
             restart = await PauseAutomaticSynchronizationAsync();
 
             var service = _serviceProvider.GetRequiredService<SpamClassificationService>();
-            warning = await action(service);
+            warning = await action(service, progress);
         }
         catch
         {
@@ -156,8 +180,12 @@ public partial class MainWindow
         }
         finally
         {
+            acceptServiceProgress = false;
+
             try
             {
+                progressWindow?.UpdateProgress(
+                    new SpamOperationProgress("Postfach wird aktualisiert …"));
                 await TrySynchronizeAfterSearchMutationAsync();
             }
             finally
@@ -177,11 +205,15 @@ public partial class MainWindow
             {
                 if (_searchIsActive)
                 {
+                    progressWindow?.UpdateProgress(
+                        new SpamOperationProgress("Suchergebnisse werden aktualisiert …"));
                     await ExecuteSearchAsync();
                 }
             }
             finally
             {
+                progressWindow?.Finish();
+
                 if (restart && IsVisible)
                 {
                     StartAutomaticSynchronization();
