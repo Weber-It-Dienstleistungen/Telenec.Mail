@@ -164,7 +164,7 @@ public sealed class ImapMailDataSource : IMailDataSource
         }
     }
 
-    private static string? ResolveSpamFolderId(
+    internal static string? ResolveSpamFolderId(
         IReadOnlyList<IMailFolder> folders,
         string inboxFullName)
     {

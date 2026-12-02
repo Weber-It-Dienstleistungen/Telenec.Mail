@@ -18,6 +18,14 @@ public interface IMailSearchService
             int maximumResultCount = 200,
             CancellationToken cancellationToken = default);
 
+    // Automatic classification is restricted to freshly detected INBOX UIDs.
+    Task<AutomaticSpamFilterResult> FilterInboxSpamAsync(
+        Guid accountId,
+        uint expectedUidValidity,
+        IReadOnlyCollection<uint> uniqueIds,
+        IReadOnlyCollection<string> blockedSenders,
+        CancellationToken cancellationToken = default);
+
     // Read-only, uncapped exact sender lookup within one explicitly chosen folder.
     Task<IReadOnlyList<MailSearchHitData>> FindBySendersAsync(
         Guid accountId,

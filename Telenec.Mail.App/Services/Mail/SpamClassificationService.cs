@@ -27,6 +27,45 @@ public sealed class SpamClassificationService
         _senders = senders;
     }
 
+    // Share the same gate as manual classification and undo.
+    // The caller supplies only newly detected INBOX UIDs.
+    public async Task<AutomaticSpamFilterResult> FilterNewMessagesAsync(
+        Guid accountId,
+        uint expectedUidValidity,
+        IReadOnlyCollection<uint> uniqueIds,
+        CancellationToken cancellationToken = default)
+    {
+        if (accountId == Guid.Empty || expectedUidValidity == 0)
+        {
+            throw new ArgumentException("Mailkonto oder Posteingangsidentität ist ungültig.");
+        }
+
+        ArgumentNullException.ThrowIfNull(uniqueIds);
+        if (uniqueIds.Count == 0)
+        {
+            return AutomaticSpamFilterResult.Empty;
+        }
+
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            await EnsureActiveAccountAsync(accountId, cancellationToken);
+
+            var blocked = await _senders.GetBlockedSendersAsync(accountId, cancellationToken);
+            if (blocked.Count == 0)
+            {
+                return AutomaticSpamFilterResult.Empty;
+            }
+
+            return await _search.FilterInboxSpamAsync(
+                accountId, expectedUidValidity, uniqueIds, blocked, cancellationToken);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     public async Task<SpamClassificationResult> ClassifyAsync(
         Guid accountId,
         IReadOnlyCollection<MailSearchHitData> selectedHits,

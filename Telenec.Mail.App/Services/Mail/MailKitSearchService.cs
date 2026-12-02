@@ -187,6 +187,205 @@ public sealed class MailKitSearchService :
         }
     }
 
+    public async Task<AutomaticSpamFilterResult> FilterInboxSpamAsync(
+        Guid accountId,
+        uint expectedUidValidity,
+        IReadOnlyCollection<uint> uniqueIds,
+        IReadOnlyCollection<string> blockedSenders,
+        CancellationToken cancellationToken = default)
+    {
+        if (accountId == Guid.Empty || expectedUidValidity == 0)
+        {
+            throw new ArgumentException("Mailkonto oder Posteingangsidentität ist ungültig.");
+        }
+
+        ArgumentNullException.ThrowIfNull(uniqueIds);
+        ArgumentNullException.ThrowIfNull(blockedSenders);
+
+        if (uniqueIds.Any(uid => uid == 0))
+        {
+            throw new ArgumentException("Ungültige Nachrichten-ID.", nameof(uniqueIds));
+        }
+
+        var requested = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var address in blockedSenders)
+        {
+            if (!SpamSenderStore.TryNormalizeSenderAddress(address, out var normalized))
+            {
+                throw new ArgumentException("Ungültige Sperrlistenadresse.", nameof(blockedSenders));
+            }
+
+            requested.Add(normalized);
+        }
+
+        if (requested.Count == 0 || uniqueIds.Count == 0)
+        {
+            return AutomaticSpamFilterResult.Empty;
+        }
+
+        if (MailboxConnectivityState.IsOfflineCacheActive)
+        {
+            throw new InvalidOperationException("Automatische Spamfilterung ist offline nicht verfügbar.");
+        }
+
+        using var client = await CreateAuthenticatedClientAsync(
+            cancellationToken, expectedAccountId: accountId);
+
+        try
+        {
+            var inbox = client.Inbox;
+            await inbox.OpenAsync(FolderAccess.ReadOnly, cancellationToken);
+            EnsureExactSenderFolderIdentity(inbox, expectedUidValidity);
+
+            var recognized = new HashSet<uint>();
+            var confirmed = new HashSet<uint>();
+
+            // No full-folder search and no message bodies: only the incoming UID batch.
+            foreach (var batch in uniqueIds.Distinct().Select(uid => new UniqueId(uid))
+                .Chunk(ExactSenderFetchBatchSize))
+            {
+                var summaries = await inbox.FetchAsync(batch,
+                    MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
+                    MessageSummaryItems.Flags, cancellationToken);
+
+                EnsureExactSenderFolderIdentity(inbox, expectedUidValidity);
+                var pending = batch.ToHashSet();
+
+                foreach (var summary in summaries)
+                {
+                    if (!summary.UniqueId.IsValid || !pending.Remove(summary.UniqueId))
+                    {
+                        continue;
+                    }
+
+                    if (summary.Envelope is null || !summary.Flags.HasValue)
+                    {
+                        throw new InvalidOperationException(
+                            "Ein Nachrichtenkopf konnte nicht eindeutig geprüft werden.");
+                    }
+
+                    if (!summary.Flags.Value.HasFlag(MessageFlags.Deleted) &&
+                        MatchesExactSender(summary, requested))
+                    {
+                        recognized.Add(summary.UniqueId.Id);
+                    }
+                }
+
+                // Missing UIDs may have been moved or expunged by another client.
+                // They are not candidates for a server mutation.
+            }
+
+            if (recognized.Count == 0)
+            {
+                return AutomaticSpamFilterResult.Empty;
+            }
+
+            try
+            {
+                var folders = await GetSearchableFoldersAsync(client, cancellationToken);
+                var targetId = ImapMailDataSource.ResolveSpamFolderId(folders, inbox.FullName);
+                var target = folders.SingleOrDefault(folder => string.Equals(
+                    folder.FullName, targetId, StringComparison.OrdinalIgnoreCase));
+
+                if (target is null || string.Equals(target.FullName, inbox.FullName,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException("Kein eindeutiger Spamordner vorhanden.");
+                }
+
+                // Do not fall back to COPY/STORE/EXPUNGE in an unattended operation.
+                if (!client.Capabilities.HasFlag(ImapCapabilities.Move))
+                {
+                    throw new NotSupportedException("Der Mailserver unterstützt kein natives IMAP MOVE.");
+                }
+
+                await inbox.OpenAsync(FolderAccess.ReadWrite, cancellationToken);
+                EnsureExactSenderFolderIdentity(inbox, expectedUidValidity);
+
+                foreach (var batch in recognized.OrderBy(uid => uid)
+                    .Select(uid => new UniqueId(uid)).Chunk(ExactSenderFetchBatchSize))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    if (MailboxConnectivityState.IsOfflineCacheActive ||
+                        (await _mailAccountStore.GetActiveAccountAsync(cancellationToken))?.AccountId != accountId)
+                    {
+                        throw new InvalidOperationException("Das aktive Mailkonto wurde gewechselt.");
+                    }
+
+                    EnsureExactSenderFolderIdentity(inbox, expectedUidValidity);
+
+                    // Revalidate the exact sender and flags immediately before MOVE.
+                    var current = await inbox.FetchAsync(batch,
+                        MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
+                        MessageSummaryItems.Flags, cancellationToken);
+
+                    EnsureExactSenderFolderIdentity(inbox, expectedUidValidity);
+                    var pending = batch.ToHashSet();
+
+                    var toMove = current.Where(summary =>
+                            summary.UniqueId.IsValid && pending.Remove(summary.UniqueId) &&
+                            summary.Flags.HasValue &&
+                            !summary.Flags.Value.HasFlag(MessageFlags.Deleted) &&
+                            MatchesExactSender(summary, requested))
+                        .Select(summary => summary.UniqueId)
+                        .ToArray();
+
+                    if (toMove.Length == 0)
+                    {
+                        continue;
+                    }
+
+                    await inbox.MoveToAsync(toMove, target, cancellationToken);
+
+                    var remaining = await inbox.FetchAsync(toMove,
+                        MessageSummaryItems.UniqueId, cancellationToken);
+                    EnsureExactSenderFolderIdentity(inbox, expectedUidValidity);
+
+                    var remainingIds = remaining.Where(summary => summary.UniqueId.IsValid)
+                        .Select(summary => summary.UniqueId).ToHashSet();
+
+                    foreach (var uid in toMove)
+                    {
+                        if (!remainingIds.Contains(uid))
+                        {
+                            confirmed.Add(uid.Id);
+                        }
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                // A failed MOVE may already have modified the mailbox.
+                // Report confirmed work; never automatically repeat an ambiguous MOVE.
+                _logger.LogWarning(
+                    "Automatic spam filtering incomplete. RecognizedCount={RecognizedCount}, ConfirmedCount={ConfirmedCount}, ExceptionType={ExceptionType}.",
+                    recognized.Count, confirmed.Count, exception.GetType().Name);
+            }
+
+            _logger.LogInformation(
+                "Automatic spam filtering completed. RecognizedCount={RecognizedCount}, ConfirmedCount={ConfirmedCount}.",
+                recognized.Count, confirmed.Count);
+
+            return new AutomaticSpamFilterResult(
+                recognized.OrderBy(uid => uid).ToArray(),
+                confirmed.OrderBy(uid => uid).ToArray());
+        }
+        finally
+        {
+            await DisconnectSafelyAsync(client);
+        }
+    }
+
+    private static bool MatchesExactSender(IMessageSummary summary, HashSet<string> addresses)
+    {
+        var from = summary.Envelope?.From;
+        return from is not null && from.Count == 1 &&
+            from[0] is MailboxAddress mailbox &&
+            SpamSenderStore.TryNormalizeSenderAddress(mailbox.Address, out var sender) &&
+            addresses.Contains(sender);
+    }
+
     public async Task<IReadOnlyList<MailSearchHitData>> FindBySendersAsync(
         Guid accountId,
         string folderId,
@@ -302,11 +501,7 @@ public sealed class MailKitSearchService :
                     }
 
                     // Ambiguous or missing From addresses are not classified automatically.
-                    var from = summary.Envelope.From;
-                    if (from is null || from.Count != 1 ||
-                        from[0] is not MailboxAddress mailbox ||
-                        !SpamSenderStore.TryNormalizeSenderAddress(mailbox.Address, out var sender) ||
-                        !requested.Contains(sender))
+                    if (!MatchesExactSender(summary, requested))
                     {
                         continue;
                     }
