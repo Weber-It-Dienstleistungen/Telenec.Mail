@@ -236,6 +236,7 @@ public partial class App : Application
                         SqliteSettingsStore>();
 
                     services.AddSingleton<SpamSenderStore>();
+                    services.AddSingleton<SpamClassificationService>();
 
                     /*
                      * Erkannte Lesebestätigungen werden lokal

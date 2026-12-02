@@ -884,11 +884,39 @@ public sealed class MailKitSearchService :
         }
     }
 
-    public async Task<MailMoveResult>
-        MoveAsync(
-            MailSearchHitData searchHit,
-            string targetFolderId,
-            CancellationToken cancellationToken = default)
+    public Task<MailMoveResult> MoveAsync(
+        MailSearchHitData searchHit,
+        string targetFolderId,
+        CancellationToken cancellationToken = default)
+    {
+        return MoveWithAccountAsync(searchHit, targetFolderId, null, cancellationToken);
+    }
+
+    public Task<MailMoveResult> MoveForSpamClassificationAsync(
+        Guid accountId,
+        MailSearchHitData searchHit,
+        string targetFolderId,
+        CancellationToken cancellationToken = default)
+    {
+        if (accountId == Guid.Empty)
+        {
+            throw new ArgumentException("Die Account-ID darf nicht leer sein.", nameof(accountId));
+        }
+
+        if (MailboxConnectivityState.IsOfflineCacheActive)
+        {
+            throw new InvalidOperationException(
+                "Diese Aktion benötigt eine aktive Verbindung zum Mailserver.");
+        }
+
+        return MoveWithAccountAsync(searchHit, targetFolderId, accountId, cancellationToken);
+    }
+
+    private async Task<MailMoveResult> MoveWithAccountAsync(
+        MailSearchHitData searchHit,
+        string targetFolderId,
+        Guid? expectedAccountId,
+        CancellationToken cancellationToken)
     {
         ValidateSearchHit(
             searchHit);
@@ -902,7 +930,7 @@ public sealed class MailKitSearchService :
 
         using var client =
             await CreateAuthenticatedClientAsync(
-                cancellationToken);
+                cancellationToken, expectedAccountId);
 
         try
         {
@@ -1162,6 +1190,8 @@ public sealed class MailKitSearchService :
                 "Die E-Mail ist in diesem Serverzustand nicht mehr eindeutig verfügbar.");
         }
 
+        ValidateFolderIdentity(sourceFolder, searchHit);
+
         var sourceUniqueId =
             new UniqueId(
                 searchHit.UniqueId);
@@ -1198,6 +1228,8 @@ public sealed class MailKitSearchService :
             new List<
                 MailMoveUidMapping>();
 
+        uint targetUidValidity = 0;
+
         if (uniqueIdMap.TryGetValue(
                 sourceUniqueId,
                 out var targetUniqueId) &&
@@ -1214,6 +1246,8 @@ public sealed class MailKitSearchService :
             await targetFolder.OpenAsync(
                 FolderAccess.ReadOnly,
                 cancellationToken);
+
+            targetUidValidity = targetFolder.UidValidity;
 
             var targetSummaries =
                 await targetFolder.FetchAsync(
@@ -1232,7 +1266,9 @@ public sealed class MailKitSearchService :
                         summary.UniqueId ==
                             targetUniqueId);
 
-            if (targetSummary is null ||
+            if (targetUidValidity == 0 ||
+                targetFolder.UidValidity != targetUidValidity ||
+                targetSummary is null ||
                 !MessageIdsMatch(
                     searchHit.MessageId,
                     targetSummary.Envelope?.MessageId))
@@ -1250,7 +1286,10 @@ public sealed class MailKitSearchService :
                 targetFolder.FullName,
 
             UidMappings:
-                mappings);
+                mappings)
+        {
+            TargetUidValidity = targetUidValidity
+        };
     }
 
     private static async Task<IReadOnlyList<MailSearchHitData>>

@@ -5,6 +5,9 @@ public sealed record MailMoveResult(
     string TargetFolderId,
     IReadOnlyList<MailMoveUidMapping> UidMappings)
 {
+    // Populated by verified search moves; legacy move callers may leave it zero.
+    public uint TargetUidValidity { get; init; }
+
     public bool CanUndo =>
         UidMappings.Count > 0;
 

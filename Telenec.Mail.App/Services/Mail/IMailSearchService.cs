@@ -59,6 +59,13 @@ public interface IMailSearchService
         string targetFolderId,
         CancellationToken cancellationToken = default);
 
+    // Explicit account binding for spam classification and its later undo.
+    Task<MailMoveResult> MoveForSpamClassificationAsync(
+        Guid accountId,
+        MailSearchHitData searchHit,
+        string targetFolderId,
+        CancellationToken cancellationToken = default);
+
     Task<MailMoveResult> MoveAsync(
         MailSearchHitData searchHit,
         string targetFolderId,
