@@ -194,6 +194,77 @@ public sealed class SpamClassificationService
         }
     }
 
+    // Undo is intentionally single-use at the UI boundary. An ambiguous MOVE
+    // must not be retried, since the original UID may no longer exist.
+    public async Task UndoAsync(
+        SpamClassificationResult operation,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(operation);
+
+        if (!operation.Completed ||
+            operation.ServerStateUncertain || operation.BlockListStateUncertain)
+        {
+            throw new InvalidOperationException("Die ursprüngliche Spam-Aktion ist nicht eindeutig bestätigt.");
+        }
+
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            await EnsureActiveAccountAsync(operation.AccountId, cancellationToken);
+
+            var blocked = (await _senders.GetBlockedSendersAsync(
+                operation.AccountId, cancellationToken)).ToHashSet(StringComparer.Ordinal);
+
+            if (operation.ChangedBlockedSenders.Any(address =>
+                blocked.Contains(address) != operation.MarkAsSpam))
+            {
+                throw new InvalidOperationException("Die Sperrliste wurde zwischenzeitlich geändert.");
+            }
+
+            // Validate every moved message before the first reverse MOVE.
+            foreach (var group in operation.ConfirmedMoves.GroupBy(
+                move => move.Moved.FolderId, StringComparer.OrdinalIgnoreCase))
+            {
+                var addresses = group.Select(move => move.Moved.SenderAddress)
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var current = await _search.FindBySendersAsync(
+                    operation.AccountId, group.Key, addresses, cancellationToken);
+
+                if (group.Any(move => !current.Any(hit => SameIdentity(hit, move.Moved))))
+                {
+                    throw new InvalidOperationException(
+                        "Mindestens eine verschobene Nachricht ist nicht mehr eindeutig verfügbar.");
+                }
+            }
+
+            foreach (var move in operation.ConfirmedMoves.Reverse())
+            {
+                await EnsureActiveAccountAsync(operation.AccountId, cancellationToken);
+
+                var reversed = await _search.MoveForSpamClassificationAsync(
+                    operation.AccountId, move.Moved, move.Original.FolderId,
+                    cancellationToken, expectedTargetUidValidity: move.Original.UidValidity);
+
+                if (reversed.TargetUidValidity != move.Original.UidValidity ||
+                    reversed.UidMappings.Count != 1 ||
+                    reversed.UidMappings[0].SourceUniqueId != move.Moved.UniqueId ||
+                    reversed.UidMappings[0].TargetUniqueId == 0)
+                {
+                    throw new InvalidOperationException("Die Rückverschiebung konnte nicht eindeutig bestätigt werden.");
+                }
+            }
+
+            await EnsureActiveAccountAsync(operation.AccountId, cancellationToken);
+            await _senders.SetBlockedAsync(operation.AccountId,
+                operation.ChangedBlockedSenders, !operation.MarkAsSpam, cancellationToken);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private async Task EnsureActiveAccountAsync(
         Guid accountId, CancellationToken cancellationToken)
     {

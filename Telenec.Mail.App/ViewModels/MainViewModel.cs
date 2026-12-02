@@ -41,6 +41,34 @@ public sealed class MainViewModel : BaseViewModel
     private MailMessageItemViewModel? _selectedMessage;
 
     private MailMoveResult? _lastMoveOperation;
+    internal SpamClassificationResult? LastSpamClassification { get; private set; }
+
+    internal void RememberSpamClassification(SpamClassificationResult? operation)
+    {
+        SetLastMoveOperation(null);
+        LastSpamClassification = operation;
+    }
+
+    internal bool TryGetSpamSelectionHits(
+        MailFolderItemViewModel source,
+        IReadOnlyList<MailMessageItemViewModel> messages,
+        out MailSearchHitData[] hits)
+    {
+        hits = Array.Empty<MailSearchHitData>();
+        if (!ReferenceEquals(SelectedFolder, source) || IsLoading || IsLoadingMoreMessages ||
+            messages.Count == 0 ||
+            !_uidValidityByFolder.TryGetValue(source.FolderId, out var validity) || validity == 0 ||
+            messages.Any(message => message.UniqueId == 0 || !Messages.Contains(message)))
+        {
+            return false;
+        }
+
+        hits = messages.Select(message => new MailSearchHitData(
+            source.FolderId, validity, message.UniqueId, message.MessageId,
+            message.Sender, message.SenderAddress, message.RecipientAddress,
+            message.Subject, DateTimeOffset.MinValue, message.IsUnread)).ToArray();
+        return true;
+    }
 
     private CancellationTokenSource?
         _folderLoadCancellationSource;
@@ -1533,6 +1561,7 @@ public sealed class MainViewModel : BaseViewModel
                     uniqueIds,
                     cancellationToken);
 
+            LastSpamClassification = null;
             RemoveRestoredMessagesFromLastMove(
                 trashFolder.FolderId,
                 uniqueIds);
@@ -1837,6 +1866,7 @@ public sealed class MainViewModel : BaseViewModel
     private void SetLastMoveOperation(
         MailMoveResult? operation)
     {
+        LastSpamClassification = null;
         _lastMoveOperation =
             operation?.CanUndo == true
                 ? operation

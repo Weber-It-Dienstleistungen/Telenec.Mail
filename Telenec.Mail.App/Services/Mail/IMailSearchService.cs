@@ -64,7 +64,8 @@ public interface IMailSearchService
         Guid accountId,
         MailSearchHitData searchHit,
         string targetFolderId,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        uint? expectedTargetUidValidity = null);
 
     Task<MailMoveResult> MoveAsync(
         MailSearchHitData searchHit,

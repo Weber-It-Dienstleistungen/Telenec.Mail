@@ -270,6 +270,19 @@ public partial class MainWindow
         var modifiers =
             Keyboard.Modifiers;
 
+        if (e.Key == Key.Z && modifiers == ModifierKeys.Control &&
+            window._viewModel.LastSpamClassification is not null &&
+            Keyboard.FocusedElement is not TextBoxBase { IsReadOnly: false } &&
+            Keyboard.FocusedElement is not PasswordBox)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat)
+            {
+                _ = window.UndoSpamClassificationFromUiAsync();
+            }
+            return;
+        }
+
         if ((e.Key == Key.U || e.Key == Key.Q) &&
             modifiers == ModifierKeys.Control)
         {
@@ -1898,8 +1911,8 @@ public partial class MainWindow
                 ToolTip = target is null
                     ? "Kein eindeutiger Zielordner verfügbar."
                     : markAsSpam
-                        ? "In den Spamordner verschieben"
-                        : "In den Posteingang verschieben"
+                        ? "Absender sperren und passende Nachrichten aus dem Posteingang verschieben"
+                        : "Absender freigeben und passende Spam-Nachrichten zurückholen"
             };
 
             item.Click += async (_, _) =>
@@ -1960,11 +1973,9 @@ public partial class MainWindow
             return;
         }
 
-        await ExecuteSearchMoveMutationAsync(
-            selection, targetFolder, moveToTrash: false,
-            spamClassificationIsValid: () =>
-                IsCurrentSearchSpamClassificationTarget(
-                    spamFolder, targetFolder, markAsSpam) &&
+        await ClassifySpamSendersFromUiAsync(
+            selection.Select(state => state.Hit).ToArray(), markAsSpam,
+            () => IsCurrentSearchSpamClassificationTarget(spamFolder, targetFolder, markAsSpam) &&
                 _searchIsActive &&
                 selection.All(state => GetSearchResultStatesInDisplayOrder().Contains(state)));
     }
@@ -3400,6 +3411,8 @@ public partial class MainWindow
                     MessageBoxImage.Information);
                 return;
             }
+
+            _viewModel.InvalidateMoveUndoForCopy();
 
             var searchService =
                 _serviceProvider

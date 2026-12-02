@@ -896,7 +896,8 @@ public sealed class MailKitSearchService :
         Guid accountId,
         MailSearchHitData searchHit,
         string targetFolderId,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        uint? expectedTargetUidValidity = null)
     {
         if (accountId == Guid.Empty)
         {
@@ -909,14 +910,16 @@ public sealed class MailKitSearchService :
                 "Diese Aktion benötigt eine aktive Verbindung zum Mailserver.");
         }
 
-        return MoveWithAccountAsync(searchHit, targetFolderId, accountId, cancellationToken);
+        return MoveWithAccountAsync(searchHit, targetFolderId, accountId, cancellationToken,
+            expectedTargetUidValidity);
     }
 
     private async Task<MailMoveResult> MoveWithAccountAsync(
         MailSearchHitData searchHit,
         string targetFolderId,
         Guid? expectedAccountId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        uint? expectedTargetUidValidity = null)
     {
         ValidateSearchHit(
             searchHit);
@@ -944,6 +947,17 @@ public sealed class MailKitSearchService :
             {
                 throw new InvalidOperationException(
                     "Der Zielordner kann keine Nachrichten aufnehmen.");
+            }
+
+            if (expectedTargetUidValidity.HasValue)
+            {
+                await targetFolder.OpenAsync(FolderAccess.ReadOnly, cancellationToken);
+                if (expectedTargetUidValidity.Value == 0 ||
+                    targetFolder.UidValidity != expectedTargetUidValidity.Value)
+                {
+                    throw new InvalidOperationException(
+                        "Der ursprüngliche Ordner hat seine serverseitige Identität geändert.");
+                }
             }
 
             var result =

@@ -665,6 +665,19 @@ public partial class MainWindow : Window
         object sender,
         KeyEventArgs e)
     {
+        if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control &&
+            _viewModel.LastSpamClassification is not null &&
+            Keyboard.FocusedElement is not TextBoxBase { IsReadOnly: false } &&
+            Keyboard.FocusedElement is not PasswordBox)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat)
+            {
+                await UndoSpamClassificationFromUiAsync();
+            }
+            return;
+        }
+
         if (e.Key == Key.F5 &&
             Keyboard.Modifiers == ModifierKeys.None)
         {
@@ -1565,8 +1578,8 @@ public partial class MainWindow : Window
             ResolveSpamClassificationTarget(sourceFolder) is null
                 ? "Kein eindeutiger Zielordner verfügbar."
                 : sourceFolder.IsSpamFolder
-                    ? "In den Posteingang verschieben"
-                    : "In den Spamordner verschieben";
+                    ? "Absender freigeben und passende Spam-Nachrichten zurückholen"
+                    : "Absender sperren und passende Nachrichten aus dem Posteingang verschieben";
     }
 
     private async void SpamClassificationMenuItem_OnClick(
@@ -1585,10 +1598,16 @@ public partial class MainWindow : Window
             return;
         }
 
-        await MoveMessagesFromUiAsync(
-            GetMessageActionSelection(clickedMessage),
-            sourceFolder,
-            targetFolder);
+        var selection = GetMessageActionSelection(clickedMessage);
+        if (!_viewModel.TryGetSpamSelectionHits(sourceFolder, selection, out var hits))
+        {
+            return;
+        }
+
+        await ClassifySpamSendersFromUiAsync(hits, !sourceFolder.IsSpamFolder,
+            () => !_searchIsActive &&
+                _viewModel.TryGetSpamSelectionHits(sourceFolder, selection, out var current) &&
+                hits.SequenceEqual(current));
     }
 
     private void PopulateTransferToFolderMenu(
