@@ -10,7 +10,6 @@ public partial class MainWindow
     private const uint PlacementMonitorDefaultToNearest = 2;
     private const uint PlacementNoZOrder = 0x0004;
     private const uint PlacementNoActivate = 0x0010;
-    private const string PlacementNonFullscreenProperty = "NonRudeHWND";
 
     private HwndSource? _mainWindowPlacementSource;
     private IntPtr _mainWindowPlacementMonitor;
@@ -39,17 +38,6 @@ public partial class MainWindow
     private void MainWindowPlacement_OnSourceInitialized(object? sender, EventArgs e)
     {
         var handle = new WindowInteropHelper(this).Handle;
-
-        // Microsoft documents NonRudeHWND as the way to tell the shell
-        // before showing a window that it must never be treated as fullscreen.
-        // Our main window is a normal desktop window even when maximized.
-        if (handle != IntPtr.Zero &&
-            !PlacementSetProp(handle, PlacementNonFullscreenProperty, new IntPtr(1)))
-        {
-            System.Diagnostics.Trace.WriteLine(
-                $"Telenec Mail: could not mark main window as non-fullscreen. Win32Error={Marshal.GetLastWin32Error()}");
-        }
-
         _mainWindowPlacementSource = HwndSource.FromHwnd(handle);
         _mainWindowPlacementSource?.AddHook(MainWindowPlacement_WndProc);
         ScheduleMainWindowPlacementUpdate(forceBounds: true);
@@ -76,9 +64,6 @@ public partial class MainWindow
     {
         switch (message)
         {
-            case 0x0082: // WM_NCDESTROY
-                _ = PlacementRemoveProp(hwnd, PlacementNonFullscreenProperty);
-                break;
             case 0x0231: // WM_ENTERSIZEMOVE
                 _mainWindowPlacementMoving = true;
                 break;
@@ -214,15 +199,6 @@ public partial class MainWindow
         public PlacementRect WorkArea;
         public uint Flags;
     }
-
-    [DllImport("user32.dll", EntryPoint = "SetPropW", CharSet = CharSet.Unicode,
-        ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PlacementSetProp(IntPtr hwnd, string name, IntPtr value);
-
-    [DllImport("user32.dll", EntryPoint = "RemovePropW", CharSet = CharSet.Unicode,
-        ExactSpelling = true)]
-    private static extern IntPtr PlacementRemoveProp(IntPtr hwnd, string name);
 
     [DllImport("user32.dll", EntryPoint = "MonitorFromWindow")]
     private static extern IntPtr PlacementMonitorFromWindow(IntPtr hwnd, uint flags);
