@@ -55,25 +55,26 @@ public sealed class SpamClassificationService
 
             // Messages restored by undo must not be classified
             // again merely because IMAP assigned a new UID.
-            var candidates = uniqueIds
-                .Where(uid => !_restoredInboxMessages.Contains(
+            var restored = uniqueIds.Distinct()
+                .Where(uid => _restoredInboxMessages.Contains(
                     (accountId, expectedUidValidity, uid)))
-                .Distinct()
                 .ToArray();
+            var candidates = uniqueIds.Except(restored).ToArray();
 
             if (candidates.Length == 0)
             {
-                return AutomaticSpamFilterResult.Empty;
+                return AutomaticSpamFilterResult.Empty with { RestoredUniqueIds = restored };
             }
 
             var blocked = await _senders.GetBlockedSendersAsync(accountId, cancellationToken);
             if (blocked.Count == 0)
             {
-                return AutomaticSpamFilterResult.Empty;
+                return AutomaticSpamFilterResult.Empty with { RestoredUniqueIds = restored };
             }
 
-            return await _search.FilterInboxSpamAsync(
+            var result = await _search.FilterInboxSpamAsync(
                 accountId, expectedUidValidity, candidates, blocked, cancellationToken);
+            return result with { RestoredUniqueIds = restored };
         }
         finally
         {

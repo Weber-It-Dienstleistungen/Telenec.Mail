@@ -9,6 +9,9 @@ public sealed record AutomaticSpamFilterResult(
     IReadOnlyList<uint> RecognizedUniqueIds,
     IReadOnlyList<uint> MovedUniqueIds)
 {
+    // Restored messages are not new arrivals and must bypass rules and notifications.
+    public IReadOnlyList<uint> RestoredUniqueIds { get; init; } = Array.Empty<uint>();
+
     public static AutomaticSpamFilterResult Empty { get; } =
         new(Array.Empty<uint>(), Array.Empty<uint>());
 }

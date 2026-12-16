@@ -83,6 +83,8 @@ public partial class MainWindow
     private InboxNotificationMonitor?
         _inboxNotificationMonitor;
 
+    private readonly SemaphoreSlim _incomingMailProcessingGate = new(1, 1);
+
     private CancellationTokenSource?
         _desktopNotificationLoopCancellationSource;
 
@@ -372,141 +374,27 @@ public partial class MainWindow
                 cancellationToken
                     .ThrowIfCancellationRequested();
 
-                /*
-                 * Der Eingangspoller läuft jetzt unabhängig
-                 * vom Notification-Schalter.
-                 *
-                 * Nur die spätere visuelle Meldung hängt noch
-                 * von _desktopNotificationsEnabled ab.
-                 */
-                if (_inboxNotificationMonitor is null)
-                {
-                    continue;
-                }
-
-                InboxNotificationBatch?
-                    incomingBatch;
-
+                await _incomingMailProcessingGate.WaitAsync(cancellationToken);
                 try
                 {
-                    incomingBatch =
-                        await _inboxNotificationMonitor
-                            .CheckForNewMailAsync(
-                                cancellationToken);
-                }
-                catch (OperationCanceledException)
-                    when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch
-                {
-                    /*
-                     * Eine einzelne fehlgeschlagene Abfrage
-                     * beendet den Monitor nicht.
-                     */
-                    continue;
-                }
-
-                if (incomingBatch is null ||
-                    incomingBatch.NewUniqueIds.Count == 0)
-                {
-                    continue;
-                }
-
-                var movedUniqueIds =
-                    new HashSet<uint>();
-
-                try
-                {
-                    movedUniqueIds =
-                        await ApplyAutomaticMailRulesAsync(
-                            incomingBatch,
-                            cancellationToken);
-                }
-                catch (OperationCanceledException)
-                    when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch
-                {
-                    /*
-                     * Ein Regelproblem darf normale
-                     * Benachrichtigungen nicht verhindern.
-                     *
-                     * Im Fehlerfall gelten alle neuen Mails
-                     * weiterhin als nicht weggefiltert.
-                     */
-                    movedUniqueIds.Clear();
-                }
-
-                /*
-                 * Nur neue ungelesene Nachrichten, die nach
-                 * der Regelverarbeitung tatsächlich noch im
-                 * Posteingang verblieben sind, dürfen eine
-                 * Benachrichtigung erzeugen.
-                 */
-                var remainingUnreadUniqueIds =
-                    incomingBatch
-                        .NewUnreadUniqueIds
-                        .Where(
-                            uniqueId =>
-                                !movedUniqueIds.Contains(
-                                    uniqueId))
-                        .ToArray();
-
-                if (!_desktopNotificationsEnabled ||
-                    remainingUnreadUniqueIds.Length == 0)
-                {
-                    continue;
-                }
-
-                var latestMessage =
-                    incomingBatch.LatestMessage;
-
-                /*
-                 * Wurde gerade die Nachricht verschoben, deren
-                 * Details für den Hinweis geladen wurden,
-                 * verwenden wir bewusst den generischen
-                 * Hinweis.
-                 *
-                 * Dadurch zeigen wir niemals Absender/Betreff
-                 * einer Mail an, die gar nicht mehr im
-                 * Posteingang liegt.
-                 */
-                if (latestMessage is not null &&
-                    !remainingUnreadUniqueIds.Contains(
-                        latestMessage.UniqueId))
-                {
-                    latestMessage =
-                        null;
-                }
-
-                var notificationBatch =
-                    new InboxNotificationBatch(
-                        NewMessageCount:
-                            remainingUnreadUniqueIds.Length,
-
-                        LatestMessage:
-                            latestMessage)
+                    // Do not advance the UID baseline during a manual mailbox mutation.
+                    if (_isMessageMoveFromUiRunning ||
+                        _searchMutationIsRunning ||
+                        _isReadStateChangeRunning ||
+                        _isEmptyTrashOperationRunning ||
+                        _isAccountOperationInProgress ||
+                        _isLoggingOut ||
+                        MailboxConnectivityState.IsOfflineCacheActive)
                     {
-                        UidValidity =
-                            incomingBatch.UidValidity,
+                        continue;
+                    }
 
-                        NewUniqueIds =
-                            incomingBatch.NewUniqueIds,
-
-                        NewUnreadUniqueIds =
-                            remainingUnreadUniqueIds
-                    };
-
-                await Dispatcher.InvokeAsync(
-                    () =>
-                    {
-                        DispatchIncomingMailNotification(
-                            notificationBatch);
-                    });
+                    await ProcessIncomingMailCycleAsync(cancellationToken);
+                }
+                finally
+                {
+                    _incomingMailProcessingGate.Release();
+                }
             }
         }
         catch (OperationCanceledException)
@@ -528,6 +416,204 @@ public partial class MainWindow
 
             cancellationSource.Dispose();
         }
+    }
+
+    private async Task ProcessIncomingMailCycleAsync(
+        CancellationToken cancellationToken)
+    {
+        /*
+         * Der Eingangspoller läuft jetzt unabhängig
+         * vom Notification-Schalter.
+         *
+         * Nur die spätere visuelle Meldung hängt noch
+         * von _desktopNotificationsEnabled ab.
+         */
+        if (_inboxNotificationMonitor is null)
+        {
+            return;
+        }
+
+        InboxNotificationBatch?
+            incomingBatch;
+
+        try
+        {
+            incomingBatch =
+                await _inboxNotificationMonitor
+                    .CheckForNewMailAsync(
+                        cancellationToken);
+        }
+        catch (OperationCanceledException)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            /*
+             * Eine einzelne fehlgeschlagene Abfrage
+             * beendet den Monitor nicht.
+             */
+            return;
+        }
+
+        if (incomingBatch is null ||
+            incomingBatch.NewUniqueIds.Count == 0)
+        {
+            return;
+        }
+
+        // Spam has priority over ordinary rules. A recognized sender is
+        // excluded even when the server could not confirm its MOVE.
+        AutomaticSpamFilterResult spamResult;
+        try
+        {
+            if (!_desktopNotificationAccountId.HasValue)
+            {
+                return;
+            }
+
+            var spamService =
+                _serviceProvider.GetRequiredService<SpamClassificationService>();
+            spamResult = await spamService.FilterNewMessagesAsync(
+                _desktopNotificationAccountId.Value,
+                incomingBatch.UidValidity,
+                incomingBatch.NewUniqueIds,
+                cancellationToken);
+
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            // Classification is unknown. Keep the messages in the mailbox
+            // rather than passing potentially blocked senders to rules or popups.
+            _serviceProvider.GetRequiredService<ILogger<SpamClassificationService>>()
+                .LogWarning("Incoming spam check failed. ExceptionType={ExceptionType}.",
+                    exception.GetType().Name);
+            return;
+        }
+
+        var excludedUniqueIds = spamResult.RecognizedUniqueIds
+            .Concat(spamResult.RestoredUniqueIds)
+            .ToHashSet();
+
+        var remainingNewUniqueIds = incomingBatch.NewUniqueIds
+            .Where(uid => !excludedUniqueIds.Contains(uid))
+            .ToArray();
+        if (remainingNewUniqueIds.Length == 0)
+        {
+            return;
+        }
+
+        var nonSpamUnreadUniqueIds = incomingBatch.NewUnreadUniqueIds
+            .Where(uid => !excludedUniqueIds.Contains(uid))
+            .ToArray();
+
+        incomingBatch = incomingBatch with
+        {
+            NewUniqueIds = remainingNewUniqueIds,
+            NewUnreadUniqueIds = nonSpamUnreadUniqueIds,
+            NewMessageCount = nonSpamUnreadUniqueIds.Length
+        };
+
+        var movedUniqueIds =
+            new HashSet<uint>();
+
+        try
+        {
+            movedUniqueIds =
+                await ApplyAutomaticMailRulesAsync(
+                    incomingBatch,
+                    cancellationToken);
+        }
+        catch (OperationCanceledException)
+            when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            /*
+             * Ein Regelproblem darf normale
+             * Benachrichtigungen nicht verhindern.
+             *
+             * Im Fehlerfall gelten alle neuen Mails
+             * weiterhin als nicht weggefiltert.
+             */
+            movedUniqueIds.Clear();
+        }
+
+        /*
+         * Nur neue ungelesene Nachrichten, die nach
+         * der Regelverarbeitung tatsächlich noch im
+         * Posteingang verblieben sind, dürfen eine
+         * Benachrichtigung erzeugen.
+         */
+        var remainingUnreadUniqueIds =
+            incomingBatch
+                .NewUnreadUniqueIds
+                .Where(
+                    uniqueId =>
+                        !movedUniqueIds.Contains(
+                            uniqueId))
+                .ToArray();
+
+        if (!_desktopNotificationsEnabled ||
+            remainingUnreadUniqueIds.Length == 0)
+        {
+            return;
+        }
+
+        var latestMessage =
+            incomingBatch.LatestMessage;
+
+        /*
+         * Wurde gerade die Nachricht verschoben, deren
+         * Details für den Hinweis geladen wurden,
+         * verwenden wir bewusst den generischen
+         * Hinweis.
+         *
+         * Dadurch zeigen wir niemals Absender/Betreff
+         * einer Mail an, die gar nicht mehr im
+         * Posteingang liegt.
+         */
+        if (latestMessage is not null &&
+            !remainingUnreadUniqueIds.Contains(
+                latestMessage.UniqueId))
+        {
+            latestMessage =
+                null;
+        }
+
+        var notificationBatch =
+            new InboxNotificationBatch(
+                NewMessageCount:
+                    remainingUnreadUniqueIds.Length,
+
+                LatestMessage:
+                    latestMessage)
+            {
+                UidValidity =
+                    incomingBatch.UidValidity,
+
+                NewUniqueIds =
+                    incomingBatch.NewUniqueIds,
+
+                NewUnreadUniqueIds =
+                    remainingUnreadUniqueIds
+            };
+
+        await Dispatcher.InvokeAsync(
+            () =>
+            {
+                DispatchIncomingMailNotification(
+                    notificationBatch);
+            });
     }
 
     private async Task<HashSet<uint>>

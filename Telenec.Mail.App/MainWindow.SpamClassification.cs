@@ -169,8 +169,18 @@ public partial class MainWindow
 
             restart = await PauseAutomaticSynchronizationAsync();
 
-            var service = _serviceProvider.GetRequiredService<SpamClassificationService>();
-            warning = await action(service, progress);
+            // Finish any in-flight incoming batch before mutating the mailbox.
+            // The UI flags keep new incoming cycles paused during this operation.
+            await _incomingMailProcessingGate.WaitAsync();
+            try
+            {
+                var service = _serviceProvider.GetRequiredService<SpamClassificationService>();
+                warning = await action(service, progress);
+            }
+            finally
+            {
+                _incomingMailProcessingGate.Release();
+            }
         }
         catch
         {
