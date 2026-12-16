@@ -203,7 +203,9 @@ internal static class Program
                         buffer[0] == ActivateRequest &&
                         !dispatcher.HasShutdownStarted)
                     {
-                        dispatcher.BeginInvoke(
+                        // Queue activation without waiting for the UI thread.
+                        // Main joins this listener during dispatcher shutdown.
+                        _ = dispatcher.BeginInvoke(
                             DispatcherPriority.Normal,
                             activate);
                     }
