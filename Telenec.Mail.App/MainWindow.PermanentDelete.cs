@@ -328,7 +328,7 @@ public partial class MainWindow
         return button;
     }
 
-    private Button CreateEmptyTrashButton()
+    private Button CreateEmptyTrashButton(bool isSpam = false)
     {
         var button =
             new Button
@@ -366,7 +366,7 @@ public partial class MainWindow
                     Cursors.Hand,
 
                 ToolTip =
-                    "Papierkorb vollständig leeren"
+                    isSpam ? "Spamordner vollständig leeren" : "Papierkorb vollständig leeren"
             };
 
         /*
@@ -378,9 +378,9 @@ public partial class MainWindow
          */
         button.SetBinding(
             VisibilityProperty,
-            new Binding(
-                nameof(
-                    MainViewModel.IsTrashFolderSelected))
+            new Binding(isSpam
+                ? "SelectedFolder.IsSpamFolder"
+                : nameof(MainViewModel.IsTrashFolderSelected))
             {
                 Converter =
                     new BooleanToVisibilityConverter()
@@ -428,7 +428,7 @@ public partial class MainWindow
             new TextBlock
             {
                 Text =
-                    "Papierkorb leeren",
+                    isSpam ? "Spamordner leeren" : "Papierkorb leeren",
 
                 VerticalAlignment =
                     VerticalAlignment.Center
@@ -447,8 +447,14 @@ public partial class MainWindow
         button.Content =
             contentPanel;
 
-        button.Click +=
-            EmptyTrashButton_OnClick;
+        if (isSpam)
+        {
+            button.Click += EmptySpamButton_OnClick;
+        }
+        else
+        {
+            button.Click += EmptyTrashButton_OnClick;
+        }
 
         return button;
     }
@@ -1109,6 +1115,149 @@ public partial class MainWindow
                 IsVisible)
             {
                 StartAutomaticSynchronization();
+            }
+        }
+    }
+
+    private async void EmptySpamButton_OnClick(object sender, RoutedEventArgs e)
+    {
+        await EmptySpamFromUiAsync();
+    }
+
+    private async Task EmptySpamFromUiAsync()
+    {
+        var selectedFolder = _viewModel.SelectedFolder;
+        if (!CanStartSpamOperation || _searchIsActive ||
+            selectedFolder?.IsSpamFolder != true ||
+            selectedFolder.MessageCount <= 0 ||
+            string.IsNullOrWhiteSpace(selectedFolder.FolderId))
+        {
+            return;
+        }
+
+        // Reuse the existing guards for irreversible folder operations.
+        _isEmptyTrashOperationRunning = true;
+        _isMessageMoveFromUiRunning = true;
+
+        var root = Content as UIElement;
+        var rootWasEnabled = root?.IsEnabled ?? true;
+        var restartAutomaticSynchronization = false;
+        var serverOperationAttempted = false;
+        string? information = null;
+        string? warning = null;
+
+        try
+        {
+            if (root is not null)
+            {
+                root.IsEnabled = false;
+            }
+
+            var account = await _mailAccountStore.GetActiveAccountAsync()
+                ?? throw new InvalidOperationException("Kein aktives Mailkonto.");
+
+            if (MessageBox.Show(
+                    this,
+                    "Möchten Sie den Spamordner wirklich vollständig leeren?\n\n" +
+                    "Alle derzeit im Spamordner enthaltenen Nachrichten werden endgültig gelöscht – " +
+                    "auch Nachrichten, die aktuell nicht in der Liste sichtbar sind.\n\n" +
+                    "Dieser Vorgang kann nicht rückgängig gemacht werden. " +
+                    "Die Absendersperrliste bleibt unverändert.",
+                    "Spamordner leeren",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning,
+                    MessageBoxResult.No) != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            restartAutomaticSynchronization =
+                await PauseAutomaticSynchronizationAsync();
+
+            // Finish any ongoing automatic spam MOVE before taking the delete snapshot.
+            await _incomingMailProcessingGate.WaitAsync();
+            try
+            {
+                if (_viewModel.SelectedFolder?.IsSpamFolder != true ||
+                    !string.Equals(_viewModel.SelectedFolder.FolderId,
+                        selectedFolder.FolderId, StringComparison.Ordinal) ||
+                    MailboxConnectivityState.IsOfflineCacheActive ||
+                    (await _mailAccountStore.GetActiveAccountAsync())?.AccountId != account.AccountId)
+                {
+                    warning = "Das Mailkonto oder der ausgewählte Spamordner hat sich geändert. " +
+                        "Es wurden keine Nachrichten gelöscht.";
+                    return;
+                }
+
+                // A manual spam undo cannot restore permanently deleted messages.
+                var undo = _viewModel.LastSpamClassification;
+                if (undo is not null && undo.AccountId == account.AccountId &&
+                    undo.ConfirmedMoves.Any(move => string.Equals(
+                        move.Moved.FolderId, selectedFolder.FolderId, StringComparison.Ordinal)))
+                {
+                    _viewModel.RememberSpamClassification(null);
+                }
+
+                var service = _serviceProvider.GetRequiredService<IMailPermanentDeleteService>();
+                serverOperationAttempted = true;
+                var count = await service.EmptySpamAsync(account.AccountId, selectedFolder.FolderId);
+
+                await _viewModel.ReloadAsync();
+
+                if (count == 0)
+                {
+                    information = "Der Spamordner ist bereits leer.";
+                }
+            }
+            finally
+            {
+                _incomingMailProcessingGate.Release();
+            }
+        }
+        catch (NotSupportedException) when (serverOperationAttempted)
+        {
+            await TryReloadAfterEmptyTrashAsync();
+            warning = "Der Mailserver unterstützt das sichere vollständige Leeren " +
+                "des Spamordners nicht. Der Spamordner wurde nicht geleert.";
+        }
+        catch
+        {
+            if (serverOperationAttempted)
+            {
+                await TryReloadAfterEmptyTrashAsync();
+                warning = "Das vollständige Leeren des Spamordners konnte nicht eindeutig " +
+                    "bestätigt werden.\n\nBitte prüfen Sie den aktuellen Inhalt, " +
+                    "bevor Sie den Vorgang erneut ausführen.";
+            }
+            else
+            {
+                warning = "Der Spamordner konnte nicht zum Leeren vorbereitet werden.";
+            }
+        }
+        finally
+        {
+            _isEmptyTrashOperationRunning = false;
+            _isMessageMoveFromUiRunning = false;
+
+            if (root is not null)
+            {
+                root.IsEnabled = rootWasEnabled;
+            }
+
+            if (restartAutomaticSynchronization && IsVisible)
+            {
+                StartAutomaticSynchronization();
+            }
+
+            if (warning is not null)
+            {
+                MessageBox.Show(this, warning, "Spamordner leeren",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            else if (information is not null)
+            {
+                MessageBox.Show(this, information, "Spamordner leeren",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
             }
         }
     }

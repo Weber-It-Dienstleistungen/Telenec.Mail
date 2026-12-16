@@ -215,6 +215,36 @@ public partial class MainWindow
             .Children.Add(
                 container);
 
+        // The spam action uses the same appearance and placement.
+        var emptySpamButton = CreateEmptyTrashButton(isSpam: true);
+        emptySpamButton.Margin = new Thickness(0, 0, 8, 0);
+        emptySpamButton.VerticalAlignment = VerticalAlignment.Center;
+
+        var spamContainer = new Border
+        {
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = emptySpamButton
+        };
+
+        spamContainer.SetBinding(
+            VisibilityProperty,
+            new Binding("SelectedFolder.IsSpamFolder")
+            {
+                Converter = new BooleanToVisibilityConverter(),
+                FallbackValue = Visibility.Collapsed
+            });
+
+        spamContainer.SetBinding(
+            IsEnabledProperty,
+            new Binding("SelectedFolder.MessageCount")
+            {
+                Converter = PositiveIntegerToBooleanConverter.Instance,
+                FallbackValue = false,
+                TargetNullValue = false
+            });
+
+        _mailListHeaderActionPanel.Children.Add(spamContainer);
+
         /*
          * Aktualisieren bleibt ganz rechts.
          */
