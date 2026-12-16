@@ -14,6 +14,8 @@ public sealed class SpamClassificationService
     private readonly IMailAccountStore _accounts;
     private readonly SpamSenderStore _senders;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly HashSet<(Guid AccountId, uint UidValidity, uint UniqueId)>
+        _restoredInboxMessages = new();
 
     public SpamClassificationService(
         IMailSearchService search,
@@ -51,6 +53,19 @@ public sealed class SpamClassificationService
         {
             await EnsureActiveAccountAsync(accountId, cancellationToken);
 
+            // Messages restored by undo must not be classified
+            // again merely because IMAP assigned a new UID.
+            var candidates = uniqueIds
+                .Where(uid => !_restoredInboxMessages.Contains(
+                    (accountId, expectedUidValidity, uid)))
+                .Distinct()
+                .ToArray();
+
+            if (candidates.Length == 0)
+            {
+                return AutomaticSpamFilterResult.Empty;
+            }
+
             var blocked = await _senders.GetBlockedSendersAsync(accountId, cancellationToken);
             if (blocked.Count == 0)
             {
@@ -58,7 +73,7 @@ public sealed class SpamClassificationService
             }
 
             return await _search.FilterInboxSpamAsync(
-                accountId, expectedUidValidity, uniqueIds, blocked, cancellationToken);
+                accountId, expectedUidValidity, candidates, blocked, cancellationToken);
         }
         finally
         {
@@ -309,6 +324,16 @@ public sealed class SpamClassificationService
                     reversed.UidMappings[0].TargetUniqueId == 0)
                 {
                     throw new InvalidOperationException("Die Rückverschiebung konnte nicht eindeutig bestätigt werden.");
+                }
+
+                // Remember the newly assigned INBOX UID so that the
+                // automatic spam filter does not undo the user's undo.
+                if (string.Equals(move.Original.FolderId, "INBOX", StringComparison.OrdinalIgnoreCase))
+                {
+                    _restoredInboxMessages.Add((
+                        operation.AccountId,
+                        reversed.TargetUidValidity,
+                        reversed.UidMappings[0].TargetUniqueId));
                 }
 
                 progress?.Report(new SpamOperationProgress(
