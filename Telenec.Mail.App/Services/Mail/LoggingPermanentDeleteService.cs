@@ -224,6 +224,31 @@ public sealed class LoggingPermanentDeleteService :
         }
     }
 
+    public async Task<int> EmptySpamAsync(
+        Guid accountId,
+        string folderId,
+        CancellationToken cancellationToken = default)
+    {
+        _logger.LogWarning("Empty spam started.");
+
+        try
+        {
+            var count = await _inner.EmptySpamAsync(
+                accountId, folderId, cancellationToken);
+            _logger.LogWarning(
+                "Empty spam completed and the server snapshot was confirmed deleted. SnapshotMessageCount={SnapshotMessageCount}.",
+                count);
+            return count;
+        }
+        catch (Exception exception)
+        {
+            _logger.LogWarning(
+                "Empty spam result could not be confirmed. The final server state must be synchronized. ExceptionType={ExceptionType}.",
+                exception.GetType().Name);
+            throw;
+        }
+    }
+
     private void LogEmptyTrashFailure(
         Exception exception)
     {

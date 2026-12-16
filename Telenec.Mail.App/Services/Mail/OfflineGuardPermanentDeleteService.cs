@@ -47,6 +47,15 @@ public sealed class OfflineGuardPermanentDeleteService :
                 cancellationToken);
     }
 
+    public Task<int> EmptySpamAsync(
+        Guid accountId,
+        string folderId,
+        CancellationToken cancellationToken = default)
+    {
+        EnsureOnlineOperationAllowed();
+        return _inner.EmptySpamAsync(accountId, folderId, cancellationToken);
+    }
+
     private static void EnsureOnlineOperationAllowed()
     {
         if (!MailboxConnectivityState

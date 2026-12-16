@@ -323,16 +323,38 @@ public sealed class MailKitPermanentDeleteService :
         }
     }
 
-    public async Task<int> EmptyTrashAsync(
+    public Task<int> EmptyTrashAsync(
         string folderId,
         CancellationToken cancellationToken = default)
     {
-        ValidateFolderId(
-            folderId);
+        return EmptySystemFolderAsync(folderId, false, null, cancellationToken);
+    }
+
+    public Task<int> EmptySpamAsync(
+        Guid accountId,
+        string folderId,
+        CancellationToken cancellationToken = default)
+    {
+        if (accountId == Guid.Empty)
+        {
+            throw new ArgumentException("Ungültiges Mailkonto.", nameof(accountId));
+        }
+
+        return EmptySystemFolderAsync(folderId, true, accountId, cancellationToken);
+    }
+
+    private async Task<int> EmptySystemFolderAsync(
+        string folderId,
+        bool isSpam,
+        Guid? expectedAccountId,
+        CancellationToken cancellationToken)
+    {
+        ValidateFolderId(folderId);
+        var folderLabel = isSpam ? "Spamordner" : "Papierkorb";
 
         using var client =
             await CreateAuthenticatedClientAsync(
-                cancellationToken);
+                cancellationToken, expectedAccountId);
 
         try
         {
@@ -349,7 +371,7 @@ public sealed class MailKitPermanentDeleteService :
             {
                 throw new NotSupportedException(
                     "Der IMAP-Server unterstützt kein UIDPLUS. " +
-                    "Der Papierkorb kann deshalb nicht sicher vollständig geleert werden.");
+                    $"Der {folderLabel} kann deshalb nicht sicher vollständig geleert werden.");
             }
 
             using var emptyTrashTimeoutSource =
@@ -374,23 +396,35 @@ public sealed class MailKitPermanentDeleteService :
                     "Der angegebene Mailordner kann nicht geöffnet werden.");
             }
 
-            var trashFolder =
-                await GetTrashFolderAsync(
-                    client,
-                    operationCancellationToken);
-
-            /*
-             * Genau wie beim gezielten Permanent Delete darf
-             * auch dieser Workflow ausschließlich auf dem
-             * echten serverseitigen Papierkorb arbeiten.
-             */
-            if (!string.Equals(
-                    requestedFolder.FullName,
-                    trashFolder.FullName,
-                    StringComparison.OrdinalIgnoreCase))
+            // Resolve the system folder on the server, never trust the UI label.
+            if (isSpam)
             {
-                throw new InvalidOperationException(
-                    "Nur der Papierkorb darf vollständig geleert werden.");
+                var spamFolderId = await GetSpamFolderIdAsync(
+                    client, operationCancellationToken);
+
+                if (!string.Equals(requestedFolder.FullName, spamFolderId,
+                        StringComparison.Ordinal) ||
+                    string.Equals(requestedFolder.FullName, client.Inbox.FullName,
+                        StringComparison.OrdinalIgnoreCase) ||
+                    requestedFolder.Attributes.HasFlag(FolderAttributes.Trash) ||
+                    requestedFolder.Attributes.HasFlag(FolderAttributes.Sent) ||
+                    requestedFolder.Attributes.HasFlag(FolderAttributes.Drafts))
+                {
+                    throw new InvalidOperationException(
+                        "Nur der eindeutig ermittelte Spamordner darf vollständig geleert werden.");
+                }
+            }
+            else
+            {
+                var trashFolder = await GetTrashFolderAsync(
+                    client, operationCancellationToken);
+
+                if (!string.Equals(requestedFolder.FullName, trashFolder.FullName,
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException(
+                        "Nur der Papierkorb darf vollständig geleert werden.");
+                }
             }
 
             await requestedFolder.OpenAsync(
@@ -403,7 +437,7 @@ public sealed class MailKitPermanentDeleteService :
             if (expectedUidValidity == 0)
             {
                 throw new InvalidOperationException(
-                    "Für den Papierkorb konnte keine gültige UIDVALIDITY ermittelt werden.");
+                    $"Für den {folderLabel} konnte keine gültige UIDVALIDITY ermittelt werden.");
             }
 
             /*
@@ -456,8 +490,8 @@ public sealed class MailKitPermanentDeleteService :
                 expectedUidValidity)
             {
                 throw new InvalidOperationException(
-                    "Der serverseitige Zustand des Papierkorbs hat sich vor dem Leeren geändert. " +
-                    "Der Papierkorb muss neu synchronisiert werden.");
+                    $"Der serverseitige Zustand des Ordners {folderLabel} hat sich vor dem Leeren geändert. " +
+                    $"Der {folderLabel} muss neu synchronisiert werden.");
             }
 
             /*
@@ -470,11 +504,29 @@ public sealed class MailKitPermanentDeleteService :
              * UID und wird von dieser Aktion nicht
              * unbeabsichtigt erfasst.
              */
+            if (expectedAccountId.HasValue &&
+                (MailboxConnectivityState.IsOfflineCacheActive ||
+                 (await _mailAccountStore.GetActiveAccountAsync(operationCancellationToken))?.AccountId
+                    != expectedAccountId.Value))
+            {
+                throw new InvalidOperationException("Das aktive Mailkonto wurde gewechselt.");
+            }
+
+            if (requestedFolder.UidValidity != expectedUidValidity)
+            {
+                throw new InvalidOperationException("Die Ordneridentität wurde geändert.");
+            }
+
             await requestedFolder.AddFlagsAsync(
                 snapshotUniqueIds,
                 MessageFlags.Deleted,
                 silent: true,
                 operationCancellationToken);
+
+            if (requestedFolder.UidValidity != expectedUidValidity)
+            {
+                throw new InvalidOperationException("Die Ordneridentität wurde während des Leerens geändert.");
+            }
 
             await requestedFolder.ExpungeAsync(
                 snapshotUniqueIds,
@@ -506,6 +558,11 @@ public sealed class MailKitPermanentDeleteService :
                             summary.UniqueId)
                     .ToList();
 
+            if (requestedFolder.UidValidity != expectedUidValidity)
+            {
+                throw new InvalidOperationException("Die Ordneridentität wurde während des Leerens geändert.");
+            }
+
             if (remainingUniqueIds.Count > 0)
             {
                 /*
@@ -534,16 +591,16 @@ public sealed class MailKitPermanentDeleteService :
                 }
 
                 throw new InvalidOperationException(
-                    "Das vollständige Leeren des Papierkorbs konnte nicht eindeutig bestätigt werden. " +
-                    "Der Papierkorb muss neu synchronisiert werden.");
+                    $"Das vollständige Leeren des Ordners {folderLabel} konnte nicht eindeutig bestätigt werden. " +
+                    $"Der {folderLabel} muss neu synchronisiert werden.");
             }
 
             if (requestedFolder.UidValidity !=
                 expectedUidValidity)
             {
                 throw new InvalidOperationException(
-                    "Der serverseitige Zustand des Papierkorbs hat sich während des Leerens geändert. " +
-                    "Der Papierkorb muss neu synchronisiert werden.");
+                    $"Der serverseitige Zustand des Ordners {folderLabel} hat sich während des Leerens geändert. " +
+                    $"Der {folderLabel} muss neu synchronisiert werden.");
             }
 
             /*
@@ -663,9 +720,30 @@ public sealed class MailKitPermanentDeleteService :
         };
     }
 
+    private static async Task<string> GetSpamFolderIdAsync(
+        ImapClient client,
+        CancellationToken cancellationToken)
+    {
+        if (client.PersonalNamespaces.Count == 0)
+        {
+            throw new InvalidOperationException("Kein persönlicher Mailordner-Namensraum vorhanden.");
+        }
+
+        var folders = await client.GetFoldersAsync(
+            client.PersonalNamespaces[0], StatusItems.None, false, cancellationToken);
+        var selectableFolders = folders
+            .Where(folder => !folder.Attributes.HasFlag(FolderAttributes.NoSelect))
+            .ToArray();
+
+        return ImapMailDataSource.ResolveSpamFolderId(
+            selectableFolders, client.Inbox.FullName)
+            ?? throw new InvalidOperationException("Kein eindeutiger Spamordner vorhanden.");
+    }
+
     private async Task<ImapClient>
         CreateAuthenticatedClientAsync(
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken,
+            Guid? expectedAccountId = null)
     {
         var account =
             await _mailAccountStore
@@ -676,6 +754,11 @@ public sealed class MailKitPermanentDeleteService :
         {
             throw new InvalidOperationException(
                 "Es ist kein aktives Mailkonto eingerichtet.");
+        }
+
+        if (expectedAccountId.HasValue && account.AccountId != expectedAccountId.Value)
+        {
+            throw new InvalidOperationException("Das aktive Mailkonto wurde gewechselt.");
         }
 
         var credential =

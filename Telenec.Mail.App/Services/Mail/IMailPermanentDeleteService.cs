@@ -11,4 +11,9 @@ public interface IMailPermanentDeleteService
     Task<int> EmptyTrashAsync(
         string folderId,
         CancellationToken cancellationToken = default);
+
+    Task<int> EmptySpamAsync(
+        Guid accountId,
+        string folderId,
+        CancellationToken cancellationToken = default);
 }
