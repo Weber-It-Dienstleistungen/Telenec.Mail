@@ -1,0 +1,5 @@
+{
+    "CertificateProfileName":  "telenec-public",
+    "Endpoint":  "https://neu.codesigning.azure.net/",
+    "CodeSigningAccountName":  "telenec-codesigning"
+}
