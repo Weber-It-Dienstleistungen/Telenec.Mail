@@ -74,6 +74,54 @@ public sealed class ReleaseNotesService
     {
         return version switch
         {
+            "1.1.0" =>
+                new ReleaseNotesInfo(
+                    Version:
+                        "1.1.0",
+                    Title:
+                        "Telenec Mail wurde aktualisiert – Version 1.1.0",
+                    Intro:
+                        "Mit diesem Update setzen wir weitere Rückmeldungen unserer " +
+                        "Kunden um. Im Mittelpunkt stehen die einfachere Organisation " +
+                        "von E-Mails, die Spamverwaltung und die Bedienbarkeit.",
+                    Changes:
+                    [
+                        "Unerwünschte Absender können als Spam markiert werden. " +
+                        "Vorhandene Nachrichten dieses Absenders im Posteingang " +
+                        "werden in den Spamordner verschoben. Neue Nachrichten " +
+                        "gesperrter Absender werden bei laufendem Telenec Mail " +
+                        "automatisch ohne neue Desktop-Benachrichtigung aussortiert. " +
+                        "Die manuelle Spamklassifizierung kann rückgängig gemacht werden.",
+
+                        "Der Spamordner kann über eine eigene Schaltfläche vollständig " +
+                        "geleert werden. Vor dem endgültigen Löschen erfolgt eine " +
+                        "Sicherheitsabfrage. Die Absendersperrliste bleibt erhalten.",
+
+                        "E-Mails können über das Rechtsklick-Menü in andere Ordner " +
+                        "verschoben oder kopiert werden. Auch das Kopieren direkt " +
+                        "aus den Suchergebnissen wird unterstützt.",
+
+                        "Eine oder mehrere ausgewählte Nachrichten können mit " +
+                        "Strg+Q als gelesen und mit Strg+U als ungelesen markiert " +
+                        "werden. Die Tastenkombinationen stehen auch in der Suche " +
+                        "zur Verfügung.",
+
+                        "Dateien können direkt aus dem Windows-Explorer per " +
+                        "Drag & Drop als Anhang zu einer neuen E-Mail hinzugefügt werden.",
+
+                        "Das Hauptfenster startet jetzt maximiert. Die Fenstergröße " +
+                        "und die Breite der Navigationsbereiche passen sich besser " +
+                        "an kleinere Bildschirme und unterschiedliche Auflösungen an.",
+
+                        "Das Installationsprogramm und die Anwendungsdateien werden " +
+                        "jetzt digital von der Telenec Telekommunikation Neustadt GmbH " +
+                        "signiert. So kann Windows den Herausgeber und die " +
+                        "Unversehrtheit der signierten Dateien überprüfen."
+                    ],
+                    Footer:
+                        "Vielen Dank für Ihre Rückmeldungen! Sie helfen uns dabei, " +
+                        "Telenec Mail kontinuierlich zu verbessern."),
+
             "1.0.1" =>
                 new ReleaseNotesInfo(
                     Version:
