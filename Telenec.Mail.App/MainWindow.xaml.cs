@@ -65,6 +65,7 @@ public partial class MainWindow : Window
         IServiceProvider serviceProvider)
     {
         InitializeComponent();
+        InitializeMainWindowPlacement();
 
         _viewModel =
             viewModel;

@@ -9,8 +9,7 @@
         Title="{Binding ApplicationTitle}"
         Width="1400"
         Height="820"
-        MinWidth="1100"
-        MinHeight="650"
+        WindowState="Maximized"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource Surface.Background}"
         Foreground="{StaticResource Text.Primary}"
@@ -21,9 +20,9 @@
     <Grid>
 
         <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="240" />
-            <ColumnDefinition Width="380" />
-            <ColumnDefinition Width="*" />
+            <ColumnDefinition Width="24*" MaxWidth="240" />
+            <ColumnDefinition Width="38*" MaxWidth="380" />
+            <ColumnDefinition Width="48*" />
         </Grid.ColumnDefinitions>
 
         <!-- LINKE NAVIGATION -->
