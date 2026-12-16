@@ -10,6 +10,8 @@ public partial class MainWindow
     private const uint PlacementMonitorDefaultToNearest = 2;
     private const uint PlacementNoZOrder = 0x0004;
     private const uint PlacementNoActivate = 0x0010;
+    private const uint PlacementGetAutoHideBarEx = 0x0000000B;
+    private const int PlacementAutoHideRevealPixels = 2;
 
     private HwndSource? _mainWindowPlacementSource;
     private IntPtr _mainWindowPlacementMonitor;
@@ -148,6 +150,15 @@ public partial class MainWindow
         MinWidth = Math.Min(1100, Math.Max(1, Math.Floor(workWidth * fromDevice.M11 * 0.9)));
         MinHeight = Math.Min(650, Math.Max(1, Math.Floor(workHeight * fromDevice.M22 * 0.9)));
 
+        if (WindowState == WindowState.Maximized)
+        {
+            // A maximized WPF window can cover the shell's auto-hide reveal
+            // strip. Adjust only when an actual auto-hide appbar is present.
+            // Keep the native maximized state and leave normal windows alone.
+            ApplyAutoHideMaximizedBounds(hwnd, info);
+            return;
+        }
+
         if (WindowState != WindowState.Normal || (!forceBounds && !monitorChanged) ||
             !PlacementGetWindowRect(hwnd, out var bounds))
         {
@@ -176,6 +187,70 @@ public partial class MainWindow
         }
     }
 
+    private static void ApplyAutoHideMaximizedBounds(
+        IntPtr hwnd, PlacementMonitorInfo info)
+    {
+        if (!PlacementGetWindowRect(hwnd, out var bounds))
+        {
+            return;
+        }
+
+        var monitor = info.MonitorArea;
+        var work = info.WorkArea;
+        var left = bounds.Left;
+        var top = bounds.Top;
+        var right = bounds.Right;
+        var bottom = bounds.Bottom;
+
+        // Query each edge on this monitor, not just the primary taskbar.
+        // Leave the native resize borders untouched on all other edges.
+        for (uint edge = 0; edge < 4; edge++)
+        {
+            var data = new PlacementAppBarData
+            {
+                Size = (uint)Marshal.SizeOf<PlacementAppBarData>(),
+                Edge = edge,
+                Rect = monitor
+            };
+
+            if (PlacementSHAppBarMessage(PlacementGetAutoHideBarEx, ref data) == UIntPtr.Zero)
+            {
+                continue;
+            }
+
+            switch (edge)
+            {
+                case 0: // ABE_LEFT
+                    left = Math.Max(left, Math.Max(work.Left,
+                        monitor.Left + PlacementAutoHideRevealPixels));
+                    break;
+                case 1: // ABE_TOP
+                    top = Math.Max(top, Math.Max(work.Top,
+                        monitor.Top + PlacementAutoHideRevealPixels));
+                    break;
+                case 2: // ABE_RIGHT
+                    right = Math.Min(right, Math.Min(work.Right,
+                        monitor.Right - PlacementAutoHideRevealPixels));
+                    break;
+                case 3: // ABE_BOTTOM
+                    bottom = Math.Min(bottom, Math.Min(work.Bottom,
+                        monitor.Bottom - PlacementAutoHideRevealPixels));
+                    break;
+            }
+        }
+
+        if (right <= left || bottom <= top ||
+            (left == bounds.Left && top == bounds.Top &&
+             right == bounds.Right && bottom == bounds.Bottom))
+        {
+            return;
+        }
+
+        // Do not change z-order, activation or the window's show state.
+        _ = PlacementSetWindowPos(hwnd, IntPtr.Zero, left, top,
+            right - left, bottom - top, PlacementNoZOrder | PlacementNoActivate);
+    }
+
     private void MainWindowPlacement_OnClosed(object? sender, EventArgs e)
     {
         // HwndSource owns the hook and is disposed with the window.
@@ -199,6 +274,21 @@ public partial class MainWindow
         public PlacementRect WorkArea;
         public uint Flags;
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PlacementAppBarData
+    {
+        public uint Size;
+        public IntPtr Window;
+        public uint CallbackMessage;
+        public uint Edge;
+        public PlacementRect Rect;
+        public IntPtr Param;
+    }
+
+    [DllImport("shell32.dll", EntryPoint = "SHAppBarMessage")]
+    private static extern UIntPtr PlacementSHAppBarMessage(
+        uint message, ref PlacementAppBarData data);
 
     [DllImport("user32.dll", EntryPoint = "MonitorFromWindow")]
     private static extern IntPtr PlacementMonitorFromWindow(IntPtr hwnd, uint flags);
